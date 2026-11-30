@@ -2,10 +2,23 @@ import express from 'express';
 import session from 'express-session';
 import bcrypt from 'bcrypt';
 import { PrismaClient } from '@prisma/client';
+import { PrismaNeonHTTP } from '@prisma/adapter-neon';
+import { GoogleGenAI } from '@google/genai';
+import multer from 'multer';
+import pdfParse from 'pdf-parse/lib/pdf-parse.js';
 
 const app = express();
-const prisma = new PrismaClient();
+if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL not loaded — start with: node --watch --env-file=.env index.js');
+const adapter = new PrismaNeonHTTP(process.env.DATABASE_URL, {});
+const prisma = new PrismaClient({ adapter });
 app.use(express.json());
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+
+function requireLogin(req, res, next) {
+  if (!req.session.userId) return res.status(401).json({ error: 'Please log in' });
+  next();
+}
 
 app.use(session({
   secret: process.env.SESSION_SECRET || 'dev-only-secret',
@@ -51,6 +64,59 @@ app.get('/api/me', async (req, res) => {
 
 app.post('/api/logout', (req, res) => {
   req.session.destroy(() => res.json({ ok: true }));
+});
+
+app.post('/api/upload', requireLogin, upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded.' });
+    }
+
+    let text = '';
+    if (req.file.mimetype === 'application/pdf') {
+      const parsed = await pdfParse(req.file.buffer); // PDF -> text
+      text = parsed.text;
+    } else {
+      text = req.file.buffer.toString('utf-8'); // .txt / .md -> text
+    }
+
+    const doc = await prisma.document.create({
+      data: {
+        title: req.file.originalname,
+        content: text,
+        userId: req.session.userId,
+      },
+    });
+
+    res.json({ id: doc.id, title: doc.title, chars: text.length });
+  } catch (e) {
+    res.status(400).json({ error: 'Could not read that file. Try a text-based PDF or a .txt file.' });
+  }
+});
+
+app.post('/api/chat', requireLogin, async (req, res) => {
+  const { message, documentId } = req.body;
+  try {
+    const doc = await prisma.document.findFirst({
+      where: { id: documentId, userId: req.session.userId },
+    });
+    if (!doc) return res.status(404).json({ error: 'Upload a document first.' });
+    const response = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL,
+      contents: message,
+      config: {
+        systemInstruction:
+          `You are a study assistant. Answer the student's question using ONLY ` +
+          `the course material below. If the answer is not in it, reply ` +
+          `"That isn't covered in this material." Never use outside knowledge.\n\n` +
+          `=== COURSE MATERIAL ===\n${doc.content}`,
+      },
+    });
+    res.json({ reply: response.text });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'DocChat is unavailable right now.' });
+  }
 });
 
 app.listen(3000, () => console.log('Server running on http://localhost:3000'));
