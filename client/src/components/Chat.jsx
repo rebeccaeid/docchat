@@ -1,10 +1,19 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 
 function Chat({ documentId }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+useEffect(() => {
+  if (!documentId) return;
+  fetch(`/api/history?documentId=${documentId}`, { credentials: 'include' })
+    .then((r) => r.json())
+    .then((data) =>
+      setMessages(data.history.map((m) => ({ role: m.role, text: m.text })))
+    );
+}, [documentId]);
 
   async function send(e) {
     e.preventDefault();
